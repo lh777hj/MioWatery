@@ -3724,7 +3724,46 @@ const BAN_R=[/身体[^。！？!?\n]{0,10}诚实|诚实[^。！？!?\n]{0,4}身�
 const banHit=s=>{s=String(s==null?'':s);return BAN_W.filter(w=>s.includes(w)).concat(BAN_R.filter(r=>r.test(s)).map(r=>r.source))};
 const banBad=m=>!!m&&m.role==='assistant'&&typeof m.content==='string'&&banHit(m.content).length>0;
 async function askClean(prompt,cfg){return stripTs(await ask(prompt,null,undefined,cfg))}
-const banFilter=d=>{if(d&&Array.isArray(d.messages)){const ok=d.messages.filter(x=>!banHit(x&&typeof x==='object'?(x.text||x.content||x.narr||''):x).length);if(ok.length)d.messages=ok}return d};
+/* 自动修复掉格式：AI 把历史里的转账占位 "[你向用户转账 ¥金额，备注: xx]" 当文字吐出来时，转成真正的转账卡 */
+function fixFmt(d,keepEmpty){
+ if(!d||typeof d!=='object')return d;
+ const RE=/[\[［【]\s*(?:你向用户转账|用户向你转账|你给用户转账|你转账给用户)\s*[¥￥]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*元?\s*[，,、;；]?\s*(?:备注\s*[:：]?\s*([^\]］】\n（(]*?))?\s*(?:[（(][^)）\n]*[)）])?\s*[\]］】]/g;
+ let found=null;
+ const fix=t=>{if(typeof t!=='string'||!/转账/.test(t))return t;
+  const o=t.replace(RE,(_,a,n)=>{if(!found){const amt=parseFloat(String(a).replace(/,/g,''));if(amt>0)found={amount:amt,note:String(n||'').trim()}}return ''});
+  return o===t?t:o.replace(/^[ \t]*\n+/,'').replace(/\n{3,}/g,'\n\n').trim()};
+ if(Array.isArray(d.messages)){
+  d.messages=d.messages.map(x=>{
+   if(typeof x==='string')return fix(x);
+   if(x&&typeof x==='object'){['text','content','reply'].forEach(k=>{if(typeof x[k]==='string')x[k]=fix(x[k])})}
+   return x}).filter(x=>!(x===''||(x&&typeof x==='object'&&!x.sticker&&!x.recall_last&&!x.narr&&!x.text&&!x.content&&!x.reply&&!x.image&&!x.song&&!x.call&&!x.life)));
+ }
+ if(typeof d.reply==='string')d.reply=fix(d.reply);
+ if(!keepEmpty&&found&&Array.isArray(d.messages)&&!d.messages.length)d.messages=[found.note||'收着'];
+ if(found&&!(d.transfer&&Number(d.transfer.amount)>0))d.transfer=found;
+ return d}
+function moveMsg(i,d){const h=S.chats[cur],j=i+d;if(!h||!h[i]||!h[j])return;const a=h[i],b=h[j];h[i]=b;h[j]=a;if(a.t&&b.t)a.t=b.t;save();draw()}
+async function fixMsgFmt(i){
+ const h=S.chats[cur],m=h&&h[i];if(!m)return;const c0=String(m.content||'');
+ const isJ=/^\s*(```|\{)/.test(c0)&&/"messages"/.test(c0),voices=[];
+ const V1=/^[\[［【]\s*(?:你(?:发来|发了)?一条)?语音(?:消息)?\s*[:：]?\s*([^\]］】]+?)\s*[\]］】]$/,V2=/^[\[［【]\s*语音\s*[\]］】]\s*(.+)$/;
+ const c=isJ?c0:c0.split('\n').map(l=>{const mm=l.trim().match(V1)||l.trim().match(V2);if(mm&&mm[1]&&mm[1].trim()){voices.push(mm[1].trim());return '\u0001V'+(voices.length-1)+'\u0001'}return l}).join('\n');
+ const d=fixFmt(isJ?parseAI(c0):{messages:[c]},true);
+ const arr=(d.messages||[]).map(x=>typeof x==='string'?x:(x&&(x.text||x.content||x.narr||''))).map(x=>String(x||'').trim()).filter(Boolean).flatMap(x=>x.split(/\n+/).map(y=>y.trim()).filter(Boolean));
+ if(!d.transfer&&!voices.length&&arr.length===1&&arr[0]===c0.trim())return toast('没发现可修复的格式');
+ const t=d.transfer&&Number(d.transfer.amount)>0?Math.round(Number(d.transfer.amount)*100)/100:0;
+ if(t&&t>wlOf(cur).balance)return toast('钱包余额不足，无法生成转账卡');
+ const items=[];
+ for(let k=0;k<arr.length;k++){const x=arr[k],vm=x.match(/^\u0001V(\d+)\u0001$/);
+  if(vm){const tx=voices[+vm[1]];let au='simulated-voice';try{au=await makeVoice(tx)}catch(e){au='simulated-voice'}items.push({content:tx,audio:au})}else items.push({content:x})}
+ const news=items.map((x,k)=>k?Object.assign({role:'assistant',t:m.t||Date.now()},x):Object.assign({},m,x));
+ let pos=news.length;{const ti=c.search(/[\[［【]\s*(?:你向用户转账|用户向你转账|你给用户转账|你转账给用户)/);if(ti>=0&&!isJ)pos=Math.min(news.length,c.slice(0,ti).split(/\n+/).map(y=>y.trim()).filter(Boolean).length)}
+ if(t){const tm={role:'assistant',content:'',transfer:{id:uid(),amount:t,note:String(d.transfer.note||'').slice(0,60),status:'pending',from:cur},t:m.t||Date.now()};tm.content=trfContent(tm);news.splice(pos,0,tm);wlMove(cur,'send',t,'me',tm.transfer.note)}
+ if(!news.length)return toast('没发现可修复的格式');
+ const j=h.indexOf(m);if(j<0)return;
+ h.splice(j,1,...news);save();draw();toast('已修复格式');
+}
+const banFilter=d=>{d=fixFmt(d);if(d&&Array.isArray(d.messages)){const ok=d.messages.filter(x=>!banHit(x&&typeof x==='object'?(x.text||x.content||x.narr||''):x).length);if(ok.length)d.messages=ok}return d};
 function build(p,h,split,opt){
   const recent=h.slice(-6).map(m=>m.content).join('\n');
   const cc=CC(p.id),wb=S.worlds.filter(w=>w.on!==false&&w.content&&(opt&&opt.wbIds?opt.wbIds.includes(w.id):((w.scope||'global')==='global'||(w.scope==='contact'&&(w.contacts||[]).includes(p.id))))&&(!w.keys.trim()||(w.trigger==='keyword'&&w.keys.split(/[,，\s]+/).filter(Boolean).some(k=>recent.includes(k))))).map(w=>({content:w.content,position:w.position||'after'}));
@@ -6354,6 +6393,8 @@ function messageMenu(i){const h=S.chats[cur],m=h[i];if(!m)return;const ast=m.rol
  [{label:'多选消息',icon:'list',run:()=>{multiSelectMode=true;selectedMsgIndices.add(i);draw()}}],
  [{label:'复制消息',icon:'copy',run:()=>{const t=String(m.content||'').trim();if(!t)return toast('这条消息没有可复制的文字');ofCopy(t)}},
   {label:'编辑消息',icon:'edit',run:()=>modal(m.content||'',v=>{m.content=v;delete m.recalled;save();draw()})},
+  ...(ast?[{label:'修复格式',icon:'redo',run:()=>fixMsgFmt(i)}]:[]),
+  ...(i>0?[{label:'上移一条',icon:'list',run:()=>moveMsg(i,-1)}]:[]),
   {label:'引用回复',icon:'quote',run:()=>setQuote(m)},
    {label:fvFind(m)>=0?'取消收藏':'收藏消息',icon:'star',run:()=>fvToggle(m)},
   {label:ast?'重回':'复制到输入框',icon:ast?'redo':'copy',run:()=>{if(ast){if(busy)return;chatRedoDlg(i)}else{$('#ta').value=(m.content||'');$('#ta').focus();sIcon()}}},
